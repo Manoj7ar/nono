@@ -495,13 +495,20 @@ fn append_form_params(body: &mut Zeroizing<String>, params: &[(String, String)])
 
 /// Parse a standard OAuth2 token response JSON.
 ///
-/// Expects `{"access_token": "...", "expires_in": 3600, ...}`.
+/// Expects `{"access_token": "...", "token_type": "Bearer", "expires_in": 3600, ...}`.
 /// - `access_token` is required.
+/// - `token_type` must be `Bearer` (case-insensitive), because every injection
+///   site sends the token as `Authorization: Bearer`. RFC 6749 §7.1 forbids
+///   using a token whose type the client does not understand, so any other
+///   value fails the exchange. A missing `token_type` is accepted as Bearer
+///   with a warning, since some servers omit it despite §5.1.
 /// - `expires_in` defaults to [`DEFAULT_EXPIRES_IN_SECS`] if missing.
 fn parse_token_response(json: &str) -> Result<(Zeroizing<String>, Duration)> {
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| {
         ProxyError::OAuth2Exchange(format!("invalid JSON from token endpoint: {}", e))
     })?;
+
+    check_token_type(value.get("token_type"))?;
 
     let access_token = value
         .get("access_token")
@@ -519,6 +526,42 @@ fn parse_token_response(json: &str) -> Result<(Zeroizing<String>, Duration)> {
         Zeroizing::new(access_token.to_string()),
         Duration::from_secs(expires_in_secs),
     ))
+}
+
+/// Longest `token_type` echoed back in an error message.
+const MAX_REPORTED_TOKEN_TYPE_LEN: usize = 32;
+
+/// Accept only a Bearer `token_type` (RFC 6749 §5.1, §7.1).
+///
+/// Missing is accepted with a warning. Anything else, including an empty
+/// string or a non-string value, is an error that names the type but never
+/// the token.
+fn check_token_type(token_type: Option<&serde_json::Value>) -> Result<()> {
+    match token_type {
+        None => {
+            warn!("OAuth2 token response has no token_type; treating the token as Bearer");
+            Ok(())
+        }
+        Some(serde_json::Value::String(kind)) if kind.eq_ignore_ascii_case("bearer") => Ok(()),
+        Some(serde_json::Value::String(kind)) => Err(ProxyError::OAuth2Exchange(format!(
+            "token endpoint issued token_type \"{}\"; nono can only inject Bearer tokens",
+            sanitize_token_type(kind)
+        ))),
+        Some(_) => Err(ProxyError::OAuth2Exchange(
+            "token endpoint issued a non-string token_type; nono can only inject Bearer tokens"
+                .to_string(),
+        )),
+    }
+}
+
+/// Keep only RFC 6749 `name-char`s (`ALPHA / DIGIT / "-" / "." / "_"`) and
+/// cap the length, so a hostile token endpoint cannot put control characters
+/// or a long string into logs and diagnostics.
+fn sanitize_token_type(kind: &str) -> String {
+    kind.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        .take(MAX_REPORTED_TOKEN_TYPE_LEN)
+        .collect()
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -884,6 +927,70 @@ mod tests {
             "error should mention access_token: {}",
             msg
         );
+    }
+
+    #[test]
+    fn test_parse_token_response_accepts_bearer_in_any_case() {
+        for kind in ["Bearer", "bearer", "BEARER"] {
+            let json = format!(r#"{{"access_token":"tok","token_type":"{kind}"}}"#);
+            let (token, _) = parse_token_response(&json).unwrap();
+            assert_eq!(token.as_str(), "tok", "token_type {kind:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_token_response_missing_token_type_is_bearer() {
+        let json = r#"{"access_token":"tok","expires_in":60}"#;
+        let (token, expires) = parse_token_response(json).unwrap();
+        assert_eq!(token.as_str(), "tok");
+        assert_eq!(expires, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn test_parse_token_response_rejects_non_bearer_token_type() {
+        for kind in ["DPoP", "N_A", "mac", ""] {
+            let json = format!(
+                r#"{{"access_token":"greendale-token","token_type":"{kind}","expires_in":3600}}"#
+            );
+            let msg = parse_token_response(&json).unwrap_err().to_string();
+            assert!(
+                msg.contains(&format!("token_type \"{kind}\"")),
+                "error should name the type: {msg}"
+            );
+            assert!(
+                msg.contains("Bearer"),
+                "error should say what is supported: {msg}"
+            );
+            assert!(
+                !msg.contains("greendale-token"),
+                "error must not leak the token: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_token_response_rejects_non_string_token_type() {
+        for kind in ["null", "1", "true", r#"["Bearer"]"#, r#"{"t":"Bearer"}"#] {
+            let json = format!(r#"{{"access_token":"greendale-token","token_type":{kind}}}"#);
+            let msg = parse_token_response(&json).unwrap_err().to_string();
+            assert!(msg.contains("non-string token_type"), "{kind}: {msg}");
+            assert!(!msg.contains("greendale-token"), "{kind}: {msg}");
+        }
+    }
+
+    #[test]
+    fn test_parse_token_response_sanitizes_reported_token_type() {
+        let json = r#"{"access_token":"tok","token_type":"Bad\u001b[31m Type\n"}"#;
+        let msg = parse_token_response(json).unwrap_err().to_string();
+        assert!(msg.contains(r#"token_type "Bad31mType""#), "{msg}");
+        assert!(!msg.contains('\u{1b}'));
+        assert!(!msg.contains('\n'));
+
+        let long = "A".repeat(500);
+        let json = format!(r#"{{"access_token":"tok","token_type":"{long}"}}"#);
+        let msg = parse_token_response(&json).unwrap_err().to_string();
+        assert!(msg.contains(&format!("\"{}\"", "A".repeat(MAX_REPORTED_TOKEN_TYPE_LEN))));
+        assert!(!msg.contains(&"A".repeat(MAX_REPORTED_TOKEN_TYPE_LEN + 1)));
     }
 
     #[test]

@@ -341,12 +341,21 @@ where
         reverse::send_error_generic(stream, 417, "Expectation Failed").await?;
         return Ok(false);
     }
-    // Refuse an oversized upload before inviting it.
-    if reverse::extract_content_length(&req.header_bytes)
-        .is_some_and(|len| len > reverse::MAX_REQUEST_BODY)
-    {
-        reverse::send_error_generic(stream, 413, "Payload Too Large").await?;
-        return Ok(false);
+    // Refuse an unusable or oversized upload before inviting it.
+    match reverse::extract_content_length(&req.header_bytes) {
+        Err(reverse::ContentLengthError::Invalid) => {
+            reverse::send_error_generic(stream, 400, "Bad Request").await?;
+            return Ok(false);
+        }
+        Err(reverse::ContentLengthError::TooLarge) => {
+            reverse::send_error_generic(stream, 413, "Payload Too Large").await?;
+            return Ok(false);
+        }
+        Ok(Some(len)) if len > reverse::MAX_REQUEST_BODY => {
+            reverse::send_error_generic(stream, 413, "Payload Too Large").await?;
+            return Ok(false);
+        }
+        Ok(_) => {}
     }
     // Nothing to wait for when the client already sent (part of) the body.
     if req.buffered.is_empty() {
@@ -3918,6 +3927,38 @@ mod tests {
         let (mut client, mut server) = tokio::io::duplex(512);
         let mut req = parsed(
             b"Expect: 100-continue\r\nContent-Length: 99999999999\r\n\r\n",
+            b"",
+            None,
+        );
+        assert!(!handle_expect_continue(&mut server, &mut req).await.unwrap());
+        drop(server);
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        assert!(out.starts_with(b"HTTP/1.1 413"));
+        assert!(!String::from_utf8_lossy(&out).contains("100 Continue"));
+    }
+
+    #[tokio::test]
+    async fn expect_continue_with_invalid_length_gets_400_without_100() {
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let mut req = parsed(
+            b"Expect: 100-continue\r\nContent-Length: abc\r\n\r\n",
+            b"",
+            None,
+        );
+        assert!(!handle_expect_continue(&mut server, &mut req).await.unwrap());
+        drop(server);
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        assert!(out.starts_with(b"HTTP/1.1 400"));
+        assert!(!String::from_utf8_lossy(&out).contains("100 Continue"));
+    }
+
+    #[tokio::test]
+    async fn expect_continue_with_length_beyond_usize_gets_413_without_100() {
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let mut req = parsed(
+            b"Expect: 100-continue\r\nContent-Length: 99999999999999999999999999\r\n\r\n",
             b"",
             None,
         );

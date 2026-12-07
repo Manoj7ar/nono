@@ -1644,7 +1644,18 @@ where
             }
         };
     }
-    if let Some(len) = extract_content_length(header_bytes) {
+    let content_length = match extract_content_length(header_bytes) {
+        Ok(len) => len,
+        Err(ContentLengthError::Invalid) => {
+            send_error_generic(stream, 400, "Bad Request").await?;
+            return Ok(None);
+        }
+        Err(ContentLengthError::TooLarge) => {
+            send_error_generic(stream, 413, "Payload Too Large").await?;
+            return Ok(None);
+        }
+    };
+    if let Some(len) = content_length {
         if len > MAX_REQUEST_BODY {
             send_error_generic(stream, 413, "Payload Too Large").await?;
             return Ok(None);
@@ -1705,7 +1716,8 @@ pub(crate) fn has_chunked_transfer_encoding(header_bytes: &[u8]) -> bool {
 /// True when the inbound request declared a body framing header that we strip
 /// and must re-add as `Content-Length` after decode (including length 0).
 pub(crate) fn should_reframe_with_content_length(header_bytes: &[u8]) -> bool {
-    has_chunked_transfer_encoding(header_bytes) || extract_content_length(header_bytes).is_some()
+    has_chunked_transfer_encoding(header_bytes)
+        || matches!(extract_content_length(header_bytes), Ok(Some(_)))
 }
 
 /// Cap on trailer header lines after the final `0` chunk (DoS bound).
@@ -2126,12 +2138,29 @@ pub(crate) fn filter_headers_for_upgrade(
     ))
 }
 
+/// Why a supplied `Content-Length` value cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentLengthError {
+    /// The value is not a decimal number (RFC 9110 §8.6: `1*DIGIT`).
+    Invalid,
+    /// The value is decimal but does not fit in `usize`.
+    TooLarge,
+}
+
 /// Extract Content-Length value from raw headers.
 ///
 /// Header names are matched after `split(':')` and trim, matching hop-header
-/// stripping. Missing `:` or a non-integer value fail closed (`None`).
-pub(crate) fn extract_content_length(header_bytes: &[u8]) -> Option<usize> {
-    let header_str = std::str::from_utf8(header_bytes).ok()?;
+/// stripping. A line with no `:` or an empty name is not a `Content-Length`
+/// field. `Ok(None)` means the field is absent; a field whose value is not
+/// a decimal number is [`ContentLengthError::Invalid`], and one too large
+/// for `usize` is [`ContentLengthError::TooLarge`], so callers can refuse
+/// the request instead of treating it as having an empty body.
+pub(crate) fn extract_content_length(
+    header_bytes: &[u8],
+) -> std::result::Result<Option<usize>, ContentLengthError> {
+    let Ok(header_str) = std::str::from_utf8(header_bytes) else {
+        return Ok(None);
+    };
     for line in header_str.lines() {
         let Some((name, value)) = split_header_name_value(line) else {
             continue;
@@ -2139,9 +2168,17 @@ pub(crate) fn extract_content_length(header_bytes: &[u8]) -> Option<usize> {
         if !name.eq_ignore_ascii_case("content-length") {
             continue;
         }
-        return value.trim().parse().ok();
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ContentLengthError::Invalid);
+        }
+        // Only digits remain, so the parse can fail only on overflow.
+        return value
+            .parse()
+            .map(Some)
+            .map_err(|_| ContentLengthError::TooLarge);
     }
-    None
+    Ok(None)
 }
 
 /// Outcome of scanning a request for an HTTP `Upgrade` attempt.
@@ -3489,41 +3526,57 @@ mod tests {
     #[test]
     fn test_extract_content_length() {
         let header = b"Content-Type: application/json\r\nContent-Length: 42\r\n\r\n";
-        assert_eq!(extract_content_length(header), Some(42));
+        assert_eq!(extract_content_length(header), Ok(Some(42)));
+        assert_eq!(
+            extract_content_length(b"Content-Length: 0\r\n\r\n"),
+            Ok(Some(0))
+        );
     }
 
     #[test]
     fn test_extract_content_length_missing() {
         let header = b"Content-Type: application/json\r\n\r\n";
-        assert_eq!(extract_content_length(header), None);
+        assert_eq!(extract_content_length(header), Ok(None));
     }
 
     #[test]
     fn test_extract_content_length_accepts_space_before_colon() {
         let header = b"Content-Type: application/json\r\nContent-Length : 42\r\n\r\n";
-        assert_eq!(extract_content_length(header), Some(42));
+        assert_eq!(extract_content_length(header), Ok(Some(42)));
     }
 
     #[test]
-    fn test_extract_content_length_malformed_header_fails_closed() {
+    fn test_extract_content_length_ignores_lines_that_are_not_the_field() {
         assert_eq!(
             extract_content_length(b"Content-Length 42\r\n\r\n"),
-            None,
+            Ok(None),
             "missing colon must not parse a length"
         );
         assert_eq!(
             extract_content_length(b" : 42\r\n\r\n"),
-            None,
+            Ok(None),
             "empty name must not parse a length"
         );
+    }
+
+    #[test]
+    fn test_extract_content_length_invalid_value_is_an_error() {
+        for value in ["", "not-a-number", "+42", "-1", "4 2", "0x10", "42, 42"] {
+            let header = format!("Content-Length: {value}\r\n\r\n");
+            assert_eq!(
+                extract_content_length(header.as_bytes()),
+                Err(ContentLengthError::Invalid),
+                "value {value:?} must be refused, not read as an empty body"
+            );
+        }
+    }
+
+    #[test]
+    fn test_extract_content_length_beyond_usize_is_too_large() {
+        let header = b"Content-Length: 99999999999999999999999999\r\n\r\n";
         assert_eq!(
-            extract_content_length(b"Content-Length:\r\n\r\n"),
-            None,
-            "empty value must not parse a length"
-        );
-        assert_eq!(
-            extract_content_length(b"Content-Length: not-a-number\r\n\r\n"),
-            None
+            extract_content_length(header),
+            Err(ContentLengthError::TooLarge)
         );
     }
 
@@ -3826,6 +3879,47 @@ mod tests {
             .unwrap()
             .expect("body");
         assert_eq!(body, b"hello");
+    }
+
+    async fn read_request_body_response(headers: &'static [u8]) -> (Option<Vec<u8>>, String) {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let read_task =
+            tokio::spawn(async move { read_request_body(&mut server, headers, &[]).await });
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let result = read_task.await.unwrap().unwrap();
+        (result, String::from_utf8_lossy(&response).into_owned())
+    }
+
+    #[tokio::test]
+    async fn read_request_body_invalid_content_length_gets_400() {
+        let (result, response) =
+            read_request_body_response(b"Content-Length: not-a-number\r\n\r\n").await;
+        assert!(result.is_none(), "an invalid length must not yield a body");
+        assert!(response.contains("400 Bad Request"), "got {response:?}");
+    }
+
+    #[tokio::test]
+    async fn read_request_body_content_length_beyond_usize_gets_413() {
+        let (result, response) =
+            read_request_body_response(b"Content-Length: 99999999999999999999999999\r\n\r\n").await;
+        assert!(result.is_none());
+        assert!(
+            response.contains("413 Payload Too Large"),
+            "got {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_request_body_without_content_length_is_empty() {
+        let (client, server) = tokio::io::duplex(64);
+        drop(client);
+        let mut stream = server;
+        let body = read_request_body(&mut stream, b"Host: x\r\n\r\n", &[])
+            .await
+            .unwrap()
+            .expect("body");
+        assert!(body.is_empty());
     }
 
     #[tokio::test]
